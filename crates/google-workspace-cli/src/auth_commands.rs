@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::auth_op_connect::{ConnectConfig, ConnectError};
 use crate::credential_store;
 use crate::error::GwsError;
 
@@ -1689,6 +1690,40 @@ async fn handle_status() -> Result<(), GwsError> {
     Ok(())
 }
 
+/// Record in `output` whether 1Password is reached through a Connect server or
+/// the `op` CLI.
+fn describe_op_backend(
+    output: &mut serde_json::Value,
+    connect: &Result<Option<ConnectConfig>, ConnectError>,
+) {
+    match connect {
+        Ok(None) => output["op_backend"] = json!("cli"),
+        Ok(Some(config)) => {
+            output["op_backend"] = json!("connect");
+            output["op_connect_host"] = json!(config.display_host());
+        }
+        Err(e) => {
+            output["op_backend"] = json!("connect");
+            output["op_connect_error"] = json!(e.to_string());
+        }
+    }
+}
+
+/// Reminder for `gws auth logout` that the 1Password item itself is untouched.
+fn op_logout_notice(connect_active: bool) -> String {
+    let mut notice = "GOOGLE_WORKSPACE_CLI_OP_ITEM is set: only local cache was cleared. \
+                      To remove the 1Password item itself, use `op item delete`"
+        .to_string();
+    if connect_active {
+        notice.push_str(
+            " with OP_CONNECT_HOST and OP_CONNECT_TOKEN unset \
+             (`op` cannot delete items through a Connect server)",
+        );
+    }
+    notice.push('.');
+    notice
+}
+
 /// `gws auth status` when the 1Password backend is active.
 ///
 /// Skips the local-credential file introspection and instead fetches the
@@ -1711,6 +1746,7 @@ async fn handle_status_1password(item_env: &str) -> Result<(), GwsError> {
         "op_item": op_ref.item,
         "credential_source": "1password",
     });
+    describe_op_backend(&mut output, &ConnectConfig::from_env());
 
     // Skip remote calls in test builds.
     if cfg!(test) {
@@ -1813,11 +1849,9 @@ fn handle_logout() -> Result<(), GwsError> {
         .filter(|s| !s.trim().is_empty())
         .is_some();
     let op_notice = if op_active {
-        Some(
-            "GOOGLE_WORKSPACE_CLI_OP_ITEM is set: only local cache was cleared. \
-             To remove the 1Password item itself, use `op item delete`."
-                .to_string(),
-        )
+        // A malformed host still means `op` would see the Connect variables.
+        let connect_active = !matches!(ConnectConfig::from_env(), Ok(None));
+        Some(op_logout_notice(connect_active))
     } else {
         None
     };
@@ -2235,6 +2269,45 @@ mod tests {
 
         assert_eq!(with_env, Some("env-proj".to_string()));
         assert_eq!(with_empty_env, Some("cfg".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn describe_op_backend_reports_connect_or_cli() {
+        use crate::auth_op_connect::{HOST_ENV, TOKEN_ENV};
+        let describe = || {
+            let mut output = json!({});
+            describe_op_backend(&mut output, &ConnectConfig::from_env());
+            output
+        };
+
+        std::env::remove_var(HOST_ENV);
+        std::env::set_var(TOKEN_ENV, "secret-token");
+        let cli = describe();
+        std::env::set_var(HOST_ENV, "http://localhost:8080/");
+        let connect = describe();
+        std::env::set_var(HOST_ENV, "localhost:8080");
+        let invalid = describe();
+        std::env::remove_var(HOST_ENV);
+        std::env::remove_var(TOKEN_ENV);
+
+        assert_eq!(cli, json!({"op_backend": "cli"}));
+        assert_eq!(
+            connect,
+            json!({"op_backend": "connect", "op_connect_host": "http://localhost:8080"})
+        );
+        assert_eq!(invalid["op_backend"], "connect");
+        assert!(invalid["op_connect_error"]
+            .as_str()
+            .unwrap()
+            .contains("http://"));
+        assert!(!invalid.to_string().contains("secret-token"));
+    }
+
+    #[test]
+    fn op_logout_notice_mentions_connect_only_when_active() {
+        assert!(op_logout_notice(false).ends_with("use `op item delete`."));
+        assert!(op_logout_notice(true).contains("OP_CONNECT_HOST"));
     }
 
     #[tokio::test]

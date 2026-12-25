@@ -214,7 +214,8 @@ impl AccessTokenProvider for FakeTokenProvider {
 ///
 /// Tries credentials in order:
 /// 0. `GOOGLE_WORKSPACE_CLI_TOKEN` env var (raw access token, highest priority)
-/// 0.5. `GOOGLE_WORKSPACE_CLI_OP_ITEM` (+ optional `OP_VAULT`) — fetch from 1Password via `op` CLI
+/// 0.5. `GOOGLE_WORKSPACE_CLI_OP_ITEM` (+ optional `OP_VAULT`) — fetch from 1Password, via a Connect
+///      server when `OP_CONNECT_HOST`/`OP_CONNECT_TOKEN` are set, otherwise via the `op` CLI
 /// 1. `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` env var (plaintext JSON, can be User or Service Account)
 /// 2. Encrypted credentials at `~/.config/gws/credentials.enc`
 /// 3. Plaintext credentials at `~/.config/gws/credentials.json` (User only)
@@ -362,8 +363,8 @@ async fn load_credentials_inner(
     default_path: &std::path::Path,
 ) -> anyhow::Result<Credential> {
     // 0.5. 1Password backend — fetch credentials live from a 1Password item
-    // when GOOGLE_WORKSPACE_CLI_OP_ITEM is set. Auth mode (desktop app vs
-    // service-account token) is delegated entirely to the `op` CLI itself.
+    // when GOOGLE_WORKSPACE_CLI_OP_ITEM is set. `auth_op` picks between a Connect
+    // server and the `op` CLI, which handles desktop app vs service-account mode.
     if let Ok(item) = std::env::var("GOOGLE_WORKSPACE_CLI_OP_ITEM") {
         if !item.trim().is_empty() {
             let vault = std::env::var("GOOGLE_WORKSPACE_CLI_OP_VAULT").ok();

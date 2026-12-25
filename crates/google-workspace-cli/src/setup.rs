@@ -22,6 +22,8 @@ use std::process::Command;
 
 use serde_json::json;
 
+use crate::auth_op::OpEntry;
+use crate::auth_op_connect::{self, ConnectClient, ConnectConfig};
 use crate::error::GwsError;
 use crate::output::sanitize_for_terminal;
 
@@ -1746,88 +1748,21 @@ pub async fn run_setup(args: &[String]) -> Result<(), GwsError> {
 
 // ── 1Password guided setup ───────────────────────────────────────────
 
-/// Bare-bones 1Password vault descriptor parsed from `op vault list --format json`.
-#[derive(Debug, serde::Deserialize)]
-struct OpVault {
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-}
-
-impl OpVault {
-    fn display_name(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.title.as_deref())
-            .unwrap_or(self.id.as_str())
-    }
-}
-
 /// `gws auth setup --1password` — guided onboarding for the 1Password backend.
 ///
-/// 1. Verifies the `op` CLI is installed.
-/// 2. Lists vaults via `op vault list --format json` (proves auth works).
-/// 3. If `--vault` is supplied, validates it exists, then chains into
+/// 1. Lists vaults (proves auth works), through the Connect server when
+///    `OP_CONNECT_HOST`/`OP_CONNECT_TOKEN` are set and the `op` CLI otherwise.
+/// 2. If `--vault` is supplied, validates it exists, then chains into
 ///    `gws auth login --1password --vault <chosen> [--item <item>]`.
-/// 4. Otherwise prints the vault list and a copy-pastable hint.
+/// 3. Otherwise prints the vault list and a copy-pastable hint.
 pub async fn run_op_setup(opts: &SetupOptions) -> Result<(), GwsError> {
-    // 1. Sanity-check the op CLI is on PATH.
-    let version = tokio::process::Command::new("op")
-        .arg("--version")
-        .output()
-        .await;
-    match version {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(GwsError::Validation(format!(
-                "`op --version` failed: {}",
-                stderr.trim()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(GwsError::Validation(
-                "1Password CLI ('op') not found in PATH. \
-                 Install: https://developer.1password.com/docs/cli/get-started"
-                    .to_string(),
-            ));
-        }
-        Err(e) => {
-            return Err(GwsError::Validation(format!("Failed to run `op`: {e}")));
-        }
-    }
+    let connect = ConnectConfig::from_env().map_err(|e| GwsError::Validation(e.to_string()))?;
+    let (source, vaults) = match connect {
+        Some(config) => ("1Password Connect", list_vaults_with_connect(config).await?),
+        None => ("1Password CLI", list_vaults_with_op().await?),
+    };
 
-    // 2. List vaults — also doubles as an auth check.
-    let vaults_out = tokio::process::Command::new("op")
-        .args(["vault", "list", "--format", "json"])
-        .output()
-        .await
-        .map_err(|e| GwsError::Validation(format!("Failed to list 1Password vaults: {e}")))?;
-    if !vaults_out.status.success() {
-        let stderr = String::from_utf8_lossy(&vaults_out.stderr);
-        let stderr_lc = stderr.to_lowercase();
-        let hint = if stderr_lc.contains("connect to 1password.app")
-            || stderr_lc.contains("not currently signed in")
-        {
-            "Open the 1Password desktop app (or set OP_SERVICE_ACCOUNT_TOKEN for headless use)."
-        } else if stderr_lc.contains("service account") {
-            "OP_SERVICE_ACCOUNT_TOKEN may be invalid or revoked."
-        } else {
-            "Check your 1Password CLI auth setup."
-        };
-        return Err(GwsError::Validation(format!(
-            "`op vault list` failed: {}\n{}",
-            stderr.trim(),
-            hint
-        )));
-    }
-    let vaults: Vec<OpVault> = serde_json::from_slice(&vaults_out.stdout).map_err(|e| {
-        GwsError::Validation(format!("Failed to parse `op vault list` output: {e}"))
-    })?;
-
-    // 3. If a specific vault was named, chain into login. Otherwise display the list.
+    // If a specific vault was named, chain into login. Otherwise display the list.
     if let Some(chosen) = opts.op_vault.as_deref() {
         let lc = chosen.to_lowercase();
         let exists = vaults
@@ -1854,14 +1789,14 @@ pub async fn run_op_setup(opts: &SetupOptions) -> Result<(), GwsError> {
             login_args.push(item.to_string());
         }
         eprintln!(
-            "✓ 1Password CLI is reachable and vault '{chosen}' exists. Running `gws auth login --1password`…\n"
+            "✓ {source} is reachable and vault '{chosen}' exists. Running `gws auth login --1password`…\n"
         );
         return crate::auth_commands::run_login(&login_args).await;
     }
 
     let output = json!({
         "status": "success",
-        "message": "1Password CLI is installed and authenticated. Pick a vault, then run `gws auth login --1password --vault <name>`.",
+        "message": format!("{source} is reachable and authenticated. Pick a vault, then run `gws auth login --1password --vault <name>`."),
         "vaults": vaults
             .iter()
             .map(|v| json!({"id": v.id, "name": v.display_name()}))
@@ -1875,9 +1810,106 @@ pub async fn run_op_setup(opts: &SetupOptions) -> Result<(), GwsError> {
     Ok(())
 }
 
+async fn list_vaults_with_connect(config: ConnectConfig) -> Result<Vec<OpEntry>, GwsError> {
+    let vaults = async { ConnectClient::new(config)?.list_vaults().await };
+    vaults
+        .await
+        .map_err(|e| GwsError::Validation(format!("Failed to list 1Password vaults: {e}")))
+}
+
+/// List vaults via `op vault list --format json`, after checking `op` is installed.
+async fn list_vaults_with_op() -> Result<Vec<OpEntry>, GwsError> {
+    let version = tokio::process::Command::new("op")
+        .arg("--version")
+        .output()
+        .await;
+    match version {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(GwsError::Validation(format!(
+                "`op --version` failed: {}",
+                stderr.trim()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(GwsError::Validation(
+                "1Password CLI ('op') not found in PATH. \
+                 Install: https://developer.1password.com/docs/cli/get-started"
+                    .to_string(),
+            ));
+        }
+        Err(e) => {
+            return Err(GwsError::Validation(format!("Failed to run `op`: {e}")));
+        }
+    }
+
+    // Doubles as an auth check.
+    let vaults_out = tokio::process::Command::new("op")
+        .args(["vault", "list", "--format", "json"])
+        // `op` refuses this command if it sees these, even when they are blank.
+        .env_remove(auth_op_connect::HOST_ENV)
+        .env_remove(auth_op_connect::TOKEN_ENV)
+        .output()
+        .await
+        .map_err(|e| GwsError::Validation(format!("Failed to list 1Password vaults: {e}")))?;
+    if !vaults_out.status.success() {
+        let stderr = String::from_utf8_lossy(&vaults_out.stderr);
+        let stderr_lc = stderr.to_lowercase();
+        let hint = if stderr_lc.contains("connect to 1password.app")
+            || stderr_lc.contains("not currently signed in")
+        {
+            "Open the 1Password desktop app (or set OP_SERVICE_ACCOUNT_TOKEN for headless use)."
+        } else if stderr_lc.contains("service account") {
+            "OP_SERVICE_ACCOUNT_TOKEN may be invalid or revoked."
+        } else {
+            "Check your 1Password CLI auth setup."
+        };
+        return Err(GwsError::Validation(format!(
+            "`op vault list` failed: {}\n{}",
+            stderr.trim(),
+            hint
+        )));
+    }
+    serde_json::from_slice(&vaults_out.stdout)
+        .map_err(|e| GwsError::Validation(format!("Failed to parse `op vault list` output: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth_op_connect::mock::MockConnect;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn op_setup_lists_vaults_through_connect() {
+        let server = MockConnect::start(|_| {
+            (
+                200,
+                r#"[{"id":"v1","name":"LLC"},{"id":"v2","name":"Home"}]"#.to_string(),
+            )
+        })
+        .await;
+        std::env::set_var(auth_op_connect::HOST_ENV, &server.host);
+        std::env::set_var(auth_op_connect::TOKEN_ENV, "tok");
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let opts = parse_setup_args(&args).unwrap().unwrap();
+            async move { run_op_setup(&opts).await }
+        };
+        let listed = run(&["--1password"]).await;
+        let unknown_vault = run(&["--1password", "--vault", "Nope"]).await;
+        std::env::set_var(auth_op_connect::HOST_ENV, "no-scheme:8080");
+        let bad_host = run(&["--1password"]).await;
+        std::env::remove_var(auth_op_connect::HOST_ENV);
+        std::env::remove_var(auth_op_connect::TOKEN_ENV);
+
+        assert!(listed.is_ok(), "{listed:?}");
+        let err = unknown_vault.unwrap_err().to_string();
+        assert!(err.contains("Available: LLC, Home"), "{err}");
+        assert!(bad_host.is_err());
+        assert_eq!(server.requests().len(), 2);
+    }
     use crate::services;
     use crate::setup_tui::{PickerResult, SelectItem};
     use crossterm::event::KeyCode;

@@ -14,11 +14,13 @@
 
 //! 1Password auth backend.
 //!
-//! Shells out to the `op` CLI to fetch OAuth credentials directly from
-//! 1Password instead of reading them from local files. The `op` CLI handles
-//! authentication mode selection transparently:
-//!   - `OP_SERVICE_ACCOUNT_TOKEN` set → headless service-account mode
-//!   - otherwise → desktop-app integration (Touch ID prompt on first use)
+//! Fetches OAuth credentials directly from 1Password instead of reading them
+//! from local files. In order of precedence (the same order `op` uses):
+//!   - `OP_CONNECT_HOST` and `OP_CONNECT_TOKEN` set → 1Password Connect server,
+//!     over its REST API (see `auth_op_connect`)
+//!   - `OP_SERVICE_ACCOUNT_TOKEN` set → `op` CLI in headless service-account mode
+//!   - otherwise → `op` CLI with desktop-app integration (Touch ID prompt on
+//!     first use)
 //!
 //! Activated by setting `GOOGLE_WORKSPACE_CLI_OP_ITEM`. Optionally pair with
 //! `GOOGLE_WORKSPACE_CLI_OP_VAULT` when the item ref is bare.
@@ -28,6 +30,8 @@ use std::sync::Mutex;
 use anyhow::{anyhow, Context};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+use crate::auth_op_connect::{self, ConnectClient, ConnectConfig, ConnectError};
 
 /// Reference to a 1Password item.
 ///
@@ -144,46 +148,81 @@ struct OpItem {
     fields: Vec<OpField>,
 }
 
-/// Parse the output of `op item get <ref> --format json` into `OpItemFields`.
+/// Id and name of a vault or item, as listed by `op` or Connect. Vaults carry
+/// `name`, items carry `title`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpEntry {
+    pub id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    /// Set by Connect for items that are archived or deleted.
+    #[serde(default)]
+    state: Option<String>,
+}
+
+impl OpEntry {
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.title.as_deref())
+            .unwrap_or(self.id.as_str())
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state.as_deref(), Some("ARCHIVED" | "DELETED"))
+    }
+}
+
+/// Map a 1Password field to the name gws knows it by.
 ///
-/// Field matching is case-insensitive against the field's `label` and falls
-/// back to its `id`. Empty values are treated as absent.
+/// Matching is case-insensitive against the field's `label` and falls back to
+/// its `id`.
+pub(crate) fn canonical_field_name(label: Option<&str>, id: Option<&str>) -> Option<&'static str> {
+    match label.or(id)?.to_ascii_lowercase().as_str() {
+        "client_id" | "clientid" => Some("client_id"),
+        "client_secret" | "clientsecret" => Some("client_secret"),
+        "refresh_token" | "refreshtoken" => Some("refresh_token"),
+        "service_account_json" | "service_account" | "service_account_key" | "sa_json" => {
+            Some("service_account_json")
+        }
+        "account" | "email" => Some("account"),
+        "project_id" | "projectid" | "project" => Some("project_id"),
+        _ => None,
+    }
+}
+
+/// Parse the output of `op item get <ref> --format json` into `OpItemFields`.
 pub(crate) fn parse_op_item_json(stdout: &str) -> anyhow::Result<OpItemFields> {
     let item: OpItem = serde_json::from_str(stdout)
         .context("Failed to parse `op item get --format json` output")?;
+    Ok(item_to_fields(item))
+}
 
+/// Pick the fields gws needs out of an item. Empty values are treated as absent.
+fn item_to_fields(item: OpItem) -> OpItemFields {
     let mut fields = OpItemFields {
         item_title: item.title,
         ..Default::default()
     };
 
-    for f in &item.fields {
-        let key = f
-            .label
-            .as_deref()
-            .or(f.id.as_deref())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let value = f.value.as_deref().unwrap_or("");
-        if value.is_empty() {
+    for f in item.fields {
+        let Some(value) = f.value.filter(|v| !v.is_empty()) else {
             continue;
-        }
-        match key.as_str() {
-            "client_id" | "clientid" => fields.client_id = Some(value.to_string()),
-            "client_secret" | "clientsecret" => fields.client_secret = Some(value.to_string()),
-            "refresh_token" | "refreshtoken" => fields.refresh_token = Some(value.to_string()),
-            "service_account_json" | "service_account" | "service_account_key" | "sa_json" => {
-                fields.service_account_json = Some(value.to_string());
-            }
-            "account" | "email" => fields.account = Some(value.to_string()),
-            "project_id" | "projectid" | "project" => {
-                fields.project_id = Some(value.to_string());
-            }
+        };
+        match canonical_field_name(f.label.as_deref(), f.id.as_deref()) {
+            Some("client_id") => fields.client_id = Some(value),
+            Some("client_secret") => fields.client_secret = Some(value),
+            Some("refresh_token") => fields.refresh_token = Some(value),
+            Some("service_account_json") => fields.service_account_json = Some(value),
+            Some("account") => fields.account = Some(value),
+            Some("project_id") => fields.project_id = Some(value),
             _ => {}
         }
     }
 
-    Ok(fields)
+    fields
 }
 
 /// Convert fetched fields into the JSON shape that `auth::parse_credential_file` accepts.
@@ -283,11 +322,16 @@ static OP_RUNNER: Mutex<Option<OpRunner>> = Mutex::new(None);
 
 /// Install a stub runner for tests. The closure receives the argv (without the
 /// leading `op` binary) and returns canned output.
+///
+/// Also clears the Connect variables: a developer's shell may export them, and
+/// they would route the test to a real Connect server instead of the stub.
 #[cfg(test)]
 pub fn set_op_runner_for_test<F>(runner: F)
 where
     F: Fn(&[String]) -> OpOutput + Send + Sync + 'static,
 {
+    std::env::remove_var(auth_op_connect::HOST_ENV);
+    std::env::remove_var(auth_op_connect::TOKEN_ENV);
     let boxed: OpRunner = Box::new(move |args| {
         let out = runner(args);
         Box::pin(async move { out })
@@ -313,7 +357,15 @@ async fn run_op(args: &[String]) -> OpOutput {
         return fut.await;
     }
 
-    let result = tokio::process::Command::new("op").args(args).output().await;
+    // Reaching this point means Connect is not in use, either because it isn't
+    // fully configured or because we're falling back for a write. `op` would
+    // still switch to Connect mode if it saw these, even when they are blank.
+    let result = tokio::process::Command::new("op")
+        .args(args)
+        .env_remove(auth_op_connect::HOST_ENV)
+        .env_remove(auth_op_connect::TOKEN_ENV)
+        .output()
+        .await;
 
     match result {
         Ok(out) => OpOutput {
@@ -404,7 +456,17 @@ pub async fn fetch_item(op_ref: &OpRef) -> anyhow::Result<OpItemFields> {
 ///
 /// Used by `gws auth login` to peek at an existing item (e.g. its stored
 /// `project_id`) before the item is rewritten with fresh credentials.
+///
+/// Reads never fall back from Connect to `op`: a refusal from the Connect server
+/// is final.
 pub async fn read_item(op_ref: &OpRef) -> anyhow::Result<OpItemFields> {
+    if let Some(config) = ConnectConfig::from_env()? {
+        let item = ConnectClient::new(config)?.get_item(op_ref).await?;
+        let item: OpItem = serde_json::from_value(item)
+            .map_err(|_| anyhow!("1Password Connect returned an item gws could not read"))?;
+        return Ok(item_to_fields(item));
+    }
+
     let args = op_ref.op_get_args();
     let output = run_op(&args).await;
     if !output.success() {
@@ -417,7 +479,30 @@ pub async fn read_item(op_ref: &OpRef) -> anyhow::Result<OpItemFields> {
 
 /// Write OAuth credentials into a 1Password item. Creates the item if it does
 /// not exist; updates it if `overwrite` is true; errors otherwise.
+///
+/// With Connect configured the write goes there. Only when the server says it
+/// takes no writes at all (405, e.g. a read-only proxy) is it saved through the
+/// `op` CLI instead. A denial (401/403) is an answer, so it is never bypassed.
 pub async fn put_item(
+    op_ref: &OpRef,
+    fields: &OpItemFields,
+    overwrite: bool,
+) -> anyhow::Result<String> {
+    if let Some(config) = ConnectConfig::from_env()? {
+        match ConnectClient::new(config)?
+            .put_item(op_ref, fields, overwrite)
+            .await
+        {
+            Err(e @ ConnectError::WritesNotSupported(_)) => {
+                eprintln!("{e}. Saving through the `op` CLI instead.");
+            }
+            result => return Ok(result?),
+        }
+    }
+    put_item_with_op(op_ref, fields, overwrite).await
+}
+
+async fn put_item_with_op(
     op_ref: &OpRef,
     fields: &OpItemFields,
     overwrite: bool,
@@ -482,27 +567,46 @@ pub async fn put_item(
     }
 }
 
-/// Build `op item create/edit` assignment statements for the populated fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldKind {
+    Text,
+    Concealed,
+}
+
+/// The fields worth writing to 1Password, as `(name, kind, value)`.
 ///
-/// Empty values are skipped: `op item edit` would otherwise clear the existing
-/// field (e.g. wiping a stored `project_id`), whereas omitting the assignment
-/// leaves it untouched.
+/// Empty values are skipped: writing them would clear the existing field (e.g.
+/// wiping a stored `project_id`), whereas omitting them leaves it untouched.
+pub(crate) fn populated_fields(f: &OpItemFields) -> Vec<(&'static str, FieldKind, &str)> {
+    use FieldKind::{Concealed, Text};
+    [
+        ("client_id", Text, &f.client_id),
+        ("client_secret", Concealed, &f.client_secret),
+        ("refresh_token", Concealed, &f.refresh_token),
+        ("account", Text, &f.account),
+        ("project_id", Text, &f.project_id),
+        ("service_account_json", Concealed, &f.service_account_json),
+    ]
+    .into_iter()
+    .filter_map(|(name, kind, value)| {
+        value
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| (name, kind, v))
+    })
+    .collect()
+}
+
+/// Build `op item create/edit` assignment statements for the populated fields.
 fn build_field_assignments(f: &OpItemFields) -> Vec<String> {
-    let pairs: [(&str, &Option<String>); 6] = [
-        ("client_id[text]", &f.client_id),
-        ("client_secret[concealed]", &f.client_secret),
-        ("refresh_token[concealed]", &f.refresh_token),
-        ("account[text]", &f.account),
-        ("project_id[text]", &f.project_id),
-        ("service_account_json[concealed]", &f.service_account_json),
-    ];
-    pairs
-        .iter()
-        .filter_map(|(key, value)| {
-            value
-                .as_deref()
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| format!("{key}={v}"))
+    populated_fields(f)
+        .into_iter()
+        .map(|(name, kind, value)| {
+            let kind = match kind {
+                FieldKind::Text => "text",
+                FieldKind::Concealed => "concealed",
+            };
+            format!("{name}[{kind}]={value}")
         })
         .collect()
 }
@@ -538,6 +642,7 @@ async fn item_exists(op_ref: &OpRef) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth_op_connect::mock::{MockConnect, Request};
 
     fn sample_oauth_item() -> &'static str {
         r#"{
@@ -829,6 +934,130 @@ mod tests {
             !edit.iter().any(|a| a.starts_with("project_id")),
             "empty project_id must not be sent to `op item edit`: {edit:?}"
         );
+    }
+
+    /// Point the Connect variables at `server`. Call after installing any `op`
+    /// stub, which clears them.
+    fn use_connect(server: &MockConnect) {
+        std::env::set_var(auth_op_connect::HOST_ENV, &server.host);
+        std::env::set_var(auth_op_connect::TOKEN_ENV, "tok");
+    }
+
+    fn stop_using_connect() {
+        std::env::remove_var(auth_op_connect::HOST_ENV);
+        std::env::remove_var(auth_op_connect::TOKEN_ENV);
+    }
+
+    /// Stub `op` with a runner that always succeeds and records its argv.
+    fn record_op_calls() -> std::sync::Arc<Mutex<Vec<Vec<String>>>> {
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&calls);
+        set_op_runner_for_test(move |args| {
+            recorded.lock().unwrap().push(args.to_vec());
+            OpOutput {
+                status: Some(0),
+                stdout: sample_oauth_item().to_string(),
+                stderr: String::new(),
+                spawn_error: None,
+            }
+        });
+        calls
+    }
+
+    /// Serves one item and answers every write with `write_status`.
+    fn connect_with_writes(write_status: u16) -> impl Fn(&Request) -> (u16, String) {
+        move |req| match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/v1/vaults") => (200, r#"[{"id":"v1","name":"LLC"}]"#.to_string()),
+            ("GET", t) if t.contains("filter=") => {
+                (200, r#"[{"id":"abc123","title":"item"}]"#.to_string())
+            }
+            ("GET", _) => (200, sample_oauth_item().to_string()),
+            _ => (
+                write_status,
+                r#"{"message":"proxy is read-only"}"#.to_string(),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_item_uses_connect_when_configured() {
+        let server = MockConnect::start(connect_with_writes(405)).await;
+        let op_calls = record_op_calls();
+        use_connect(&server);
+        let op_ref = OpRef::parse("op://LLC/item", None).unwrap();
+        let fields = read_item(&op_ref).await;
+        stop_using_connect();
+        clear_op_runner_for_test();
+
+        let fields = fields.unwrap();
+        assert_eq!(fields.refresh_token.as_deref(), Some("1//rt-value"));
+        assert_eq!(
+            fields.project_id.as_deref(),
+            Some("znetstar-llc-automation")
+        );
+        assert_eq!(fields.item_title.as_deref(), Some("GWS CLI (Uptown)"));
+        assert!(op_calls.lock().unwrap().is_empty(), "op must not run");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_item_does_not_fall_back_to_op_when_connect_refuses() {
+        for status in [401, 403, 405] {
+            let server = MockConnect::start(move |_| (status, String::new())).await;
+            let op_calls = record_op_calls();
+            use_connect(&server);
+            let result = read_item(&OpRef::parse("op://LLC/item", None).unwrap()).await;
+            stop_using_connect();
+            clear_op_runner_for_test();
+
+            assert!(result.is_err(), "{status}");
+            assert!(op_calls.lock().unwrap().is_empty(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn put_item_falls_back_to_op_only_when_connect_is_read_only() {
+        let fields = OpItemFields {
+            refresh_token: Some("new-rt".into()),
+            ..Default::default()
+        };
+        let op_ref = OpRef::parse("op://LLC/item", None).unwrap();
+        for (write_status, expect_op) in [(405, true), (403, false), (401, false), (500, false)] {
+            let server = MockConnect::start(connect_with_writes(write_status)).await;
+            let op_calls = record_op_calls();
+            use_connect(&server);
+            let result = put_item(&op_ref, &fields, true).await;
+            stop_using_connect();
+            clear_op_runner_for_test();
+
+            assert_eq!(result.is_ok(), expect_op, "{write_status}: {result:?}");
+            let edited =
+                op_calls.lock().unwrap().iter().any(|a| {
+                    a[1] == "edit" && a.contains(&"refresh_token[concealed]=new-rt".into())
+                });
+            assert_eq!(edited, expect_op, "{write_status}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn put_item_does_not_fall_back_when_a_lookup_is_refused() {
+        let server = MockConnect::start(|_| (405, String::new())).await;
+        let op_calls = record_op_calls();
+        use_connect(&server);
+        let fields = OpItemFields {
+            refresh_token: Some("new-rt".into()),
+            ..Default::default()
+        };
+        let op_ref = OpRef::parse("op://LLC/item", None).unwrap();
+        let result = put_item(&op_ref, &fields, true).await;
+        stop_using_connect();
+        clear_op_runner_for_test();
+
+        assert!(result.is_err());
+        assert!(op_calls.lock().unwrap().is_empty());
     }
 
     #[test]
