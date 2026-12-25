@@ -67,6 +67,8 @@ The repository is a Cargo workspace with two crates:
 | ------------------- | ------------------------------------------------------------------------ |
 | `main.rs`           | Entrypoint, two-phase CLI parsing, method resolution                     |
 | `auth.rs`           | OAuth2 token acquisition via env vars, encrypted credentials, or ADC     |
+| `auth_op.rs`        | 1Password auth backend: item parsing, backend selection, `op` CLI        |
+| `auth_op_connect.rs` | 1Password Connect REST client (`OP_CONNECT_HOST` / `OP_CONNECT_TOKEN`)  |
 | `credential_store.rs` | AES-256-GCM encryption/decryption of credential files                  |
 | `auth_commands.rs`  | `gws auth` subcommands: `login`, `logout`, `setup`, `status`, `export`   |
 | `commands.rs`       | Recursive `clap::Command` builder from Discovery resources               |
@@ -198,8 +200,10 @@ See [`src/helpers/README.md`](crates/google-workspace-cli/src/helpers/README.md)
 | Variable | Description |
 |---|---|
 | `GOOGLE_WORKSPACE_CLI_TOKEN` | Pre-obtained OAuth2 access token (highest priority; bypasses all credential file loading) |
-| `GOOGLE_WORKSPACE_CLI_OP_ITEM` | 1Password item reference. Either a full `op://Vault/item-id` URI (vault embedded), or a bare item id/name when paired with `OP_VAULT`. Activates the 1Password auth backend (shells out to `op` CLI). |
+| `GOOGLE_WORKSPACE_CLI_OP_ITEM` | 1Password item reference. Either a full `op://Vault/item-id` URI (vault embedded), or a bare item id/name when paired with `OP_VAULT`. Activates the 1Password auth backend (uses a Connect server when configured, otherwise shells out to the `op` CLI). |
 | `GOOGLE_WORKSPACE_CLI_OP_VAULT` | 1Password vault id or name. Required only when `OP_ITEM` is a bare reference. |
+| `OP_CONNECT_HOST` | Standard 1Password env var. URL of a [1Password Connect](https://developer.1password.com/docs/connect/) server, including `http://` or `https://`. When this and `OP_CONNECT_TOKEN` are both set, gws calls the Connect REST API directly (no `op` binary needed) and `OP_SERVICE_ACCOUNT_TOKEN` is ignored, matching `op`'s own precedence. |
+| `OP_CONNECT_TOKEN` | Standard 1Password env var. Access token for the Connect server. `gws auth login --1password` needs write access to the vault; if the server accepts no writes at all (HTTP 405, e.g. a read-only proxy), that save goes through the `op` CLI instead. A 401 or 403 is never bypassed. |
 | `OP_SERVICE_ACCOUNT_TOKEN` | Standard 1Password env var (passed through to `op`). When set, `op` runs in service-account mode (CI-friendly, no desktop app). When unset, `op` uses desktop-app integration (Touch ID). |
 | `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` | Path to OAuth credentials JSON (no default; if unset, falls back to encrypted credentials in `~/.config/gws/`) |
 | `GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND` | Keyring backend: `keyring` (default, uses OS keyring with file fallback) or `file` (file only, for Docker/CI/headless) |

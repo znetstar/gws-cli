@@ -22,6 +22,7 @@
 mod auth;
 pub(crate) mod auth_commands;
 pub(crate) mod auth_op;
+pub(crate) mod auth_op_connect;
 mod client;
 mod commands;
 pub(crate) mod credential_store;
